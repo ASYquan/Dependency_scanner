@@ -34,26 +34,21 @@ import csv
 import json
 import os
 import re
-import string
 import sys
-from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 
-# Checked before the imports below, which fail on older versions.
+# Checked before importing dependency_reader, which fails on older
+# versions because of its type hints.
 if sys.version_info < (3, 10):
     sys.exit(
         f"Error: sbom.py requires Python 3.10 or newer, "
         f"this is Python {sys.version.split()[0]}"
     )
 
-from typing import TypedDict  # noqa: E402
-
 from dependency_reader import (  # noqa: E402
     PACKAGE_JSON_FILE,
     REQUIREMENTS_FILE,
-    Dependency,
     DependencyFileError,
-    StrPath,
     find_dependency_files,
     parse_package_json,
     parse_package_lock,
@@ -61,10 +56,9 @@ from dependency_reader import (  # noqa: E402
     read_repo,
 )
 
+# Names that other scripts, and the tests, can import from sbom.
 __all__ = [
-    "Dependency",
     "DependencyFileError",
-    "RepositoryInfo",
     "find_repos",
     "git_commit",
     "parse_package_json",
@@ -95,7 +89,8 @@ FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 # Scoped npm package names such as '@babel/core' start with '@', but npm
 # only allows characters that can't form a formula call, so they are
-# left as they are.
+# left as they are. The pattern is '@scope/name', where both parts use
+# lowercase letters, digits and '-._~' and don't start with '.' or '_'.
 SCOPED_NPM_NAME = re.compile(r"@[a-z0-9~-][a-z0-9._~-]*/[a-z0-9~-][a-z0-9._~-]*")
 
 EXIT_OK = 0
@@ -103,34 +98,10 @@ EXIT_ERROR = 1
 EXIT_USAGE = 2
 
 
-class RepositoryInfo(TypedDict):
-    """Summary of one scanned repository, as written to sbom.json.
-
-    Attributes
-    ----------
-    name : str
-        Name of the repository directory.
-    path : str
-        Absolute path of the repository.
-    commit : str
-        Commit hash of HEAD, or "" if it is unknown.
-    files : list of str
-        Absolute paths of the dependency files that were read.
-    dependency_count : int
-        Number of dependencies found in the repository.
-    """
-
-    name: str
-    path: str
-    commit: str
-    files: list[str]
-    dependency_count: int
-
-
 # --- repositories -----------------------------------------------------
 
 
-def find_repos(root: StrPath) -> list[str]:
+def find_repos(root: str) -> list:
     """Return the git repositories directly inside a directory.
 
     A subdirectory counts as a repository if it contains ``.git``,
@@ -138,7 +109,7 @@ def find_repos(root: StrPath) -> list[str]:
 
     Parameters
     ----------
-    root : str or os.PathLike
+    root : str
         Directory to look in.
 
     Returns
@@ -152,22 +123,22 @@ def find_repos(root: StrPath) -> list[str]:
         If `root` can't be listed.
     """
     root = os.path.abspath(root)
-    repos: list[str] = []
-    with os.scandir(root) as entries:
-        for entry in entries:
-            if entry.is_dir() and os.path.exists(os.path.join(entry.path, ".git")):
-                repos.append(entry.path)
-    return sorted(repos)
+    repos = []
+    for name in sorted(os.listdir(root)):
+        path = os.path.join(root, name)
+        if os.path.isdir(path) and os.path.exists(os.path.join(path, ".git")):
+            repos.append(path)
+    return repos
 
 
-def scan(root: StrPath) -> list[Dependency]:
+def scan(root: str) -> list:
     """Return the dependencies of every repository inside a directory.
 
     Unlike the command line tool, broken repositories are not skipped.
 
     Parameters
     ----------
-    root : str or os.PathLike
+    root : str
         Directory containing the repositories.
 
     Returns
@@ -182,29 +153,19 @@ def scan(root: StrPath) -> list[Dependency]:
     DependencyFileError
         If a dependency file can't be read or parsed.
     """
-    dependencies: list[Dependency] = []
+    dependencies = []
     for repo in find_repos(root):
-        dependencies.extend(_scan_repo(repo))
-    return dependencies
-
-
-def _scan_repo(repo: str, commit: str | None = None) -> list[Dependency]:
-    """Return a repository's dependencies, tagged with its commit.
-
-    The commit is read from the repository unless it is given.
-    """
-    if commit is None:
         commit = git_commit(repo)
-    dependencies = read_repo(repo)
-    for dep in dependencies:
-        dep["commit"] = commit
+        for dep in read_repo(repo):
+            dep["commit"] = commit
+            dependencies.append(dep)
     return dependencies
 
 
 # --- git commit -------------------------------------------------------
 
 
-def git_commit(repo_path: StrPath) -> str:
+def git_commit(repo_path: str) -> str:
     """Return the commit hash HEAD points to.
 
     Reads the files in ``.git`` directly instead of running git:
@@ -213,7 +174,7 @@ def git_commit(repo_path: StrPath) -> str:
 
     Parameters
     ----------
-    repo_path : str or os.PathLike
+    repo_path : str
         Path of the repository.
 
     Returns
@@ -228,17 +189,20 @@ def git_commit(repo_path: StrPath) -> str:
     common_dir = _common_dir(git_dir)
 
     value = _read_first_line(os.path.join(git_dir, "HEAD"))
-    # Follow symbolic refs, with a limit in case of a loop.
+    # HEAD usually says 'ref: refs/heads/main', and that ref can point
+    # to another ref. Follow them, with a limit in case of a loop.
     for _ in range(10):
         if value is None:
             return ""
         if not value.startswith("ref:"):
-            return value if _is_hash(value) else ""
+            if _is_hash(value):
+                return value
+            return ""
         value = _read_ref(git_dir, common_dir, value[4:].strip())
     return ""
 
 
-def _git_dir(repo_path: StrPath) -> str | None:
+def _git_dir(repo_path: str) -> str | None:
     """Return the git directory of a repository, or None if none."""
     dot_git = os.path.join(repo_path, ".git")
     if os.path.isdir(dot_git):
@@ -269,13 +233,17 @@ def _common_dir(git_dir: str) -> str:
 def _read_ref(git_dir: str, common_dir: str, ref: str) -> str | None:
     """Return what a ref like 'refs/heads/main' points to, or None.
 
-    Refs containing '..' are rejected, so a crafted HEAD can't make
-    the tool read files outside the git directory.
+    Refs starting with '/' or containing '..' are rejected, so a
+    crafted HEAD can't make the tool read files outside the git
+    directory.
     """
-    if ".." in ref.split("/"):
+    if ref.startswith("/") or ".." in ref.split("/"):
         return None
-    for base in dict.fromkeys((git_dir, common_dir)):
-        value = _read_first_line(os.path.join(base, *ref.split("/")))
+    folders = [git_dir]
+    if common_dir != git_dir:
+        folders.append(common_dir)
+    for folder in folders:
+        value = _read_first_line(os.path.join(folder, ref))
         if value:
             return value
     return _packed_ref(common_dir, ref)
@@ -286,7 +254,7 @@ def _packed_ref(git_dir: str, ref: str) -> str | None:
     try:
         with open(os.path.join(git_dir, "packed-refs"), encoding="utf-8") as f:
             for line in f:
-                if line.startswith(("#", "^")):
+                if line.startswith("#") or line.startswith("^"):
                     continue
                 parts = line.split()
                 if len(parts) == 2 and parts[1] == ref:
@@ -307,13 +275,18 @@ def _read_first_line(path: str) -> str | None:
 
 def _is_hash(value: str) -> bool:
     """Return True if value looks like a SHA-1 or SHA-256 hash."""
-    return len(value) in (40, 64) and all(c in string.hexdigits for c in value)
+    if len(value) != 40 and len(value) != 64:
+        return False
+    for char in value:
+        if char not in "0123456789abcdefABCDEF":
+            return False
+    return True
 
 
 # --- output -----------------------------------------------------------
 
 
-def write_csv(dependencies: Iterable[Dependency], path: StrPath) -> None:
+def write_csv(dependencies: list, path: str) -> None:
     """Write the dependencies to a CSV file, one row per dependency.
 
     The columns are those in `COLUMNS`; missing fields are left empty.
@@ -321,9 +294,9 @@ def write_csv(dependencies: Iterable[Dependency], path: StrPath) -> None:
 
     Parameters
     ----------
-    dependencies : iterable of dict
+    dependencies : list of dict
         The dependency records.
-    path : str or os.PathLike
+    path : str
         File to write. An existing file is overwritten.
 
     Raises
@@ -331,11 +304,16 @@ def write_csv(dependencies: Iterable[Dependency], path: StrPath) -> None:
     OSError
         If the file can't be written.
     """
+    # backslashreplace writes folder names that aren't valid UTF-8 as
+    # escapes such as \udcff instead of crashing.
     with open(path, "w", newline="", encoding="utf-8", errors="backslashreplace") as f:
-        writer = csv.DictWriter(f, fieldnames=COLUMNS, extrasaction="ignore")
-        writer.writeheader()
+        writer = csv.writer(f)
+        writer.writerow(COLUMNS)
         for dep in dependencies:
-            writer.writerow({col: _csv_safe(dep.get(col, "")) for col in COLUMNS})
+            row = []
+            for column in COLUMNS:
+                row.append(_csv_safe(dep.get(column, "")))
+            writer.writerow(row)
 
 
 def _csv_safe(value: str) -> str:
@@ -345,30 +323,27 @@ def _csv_safe(value: str) -> str:
     repositories, so a value like '=HYPERLINK(...)' must not run when
     sbom.csv is opened.
     """
-    if value.startswith(FORMULA_PREFIXES) and not SCOPED_NPM_NAME.fullmatch(value):
-        return "'" + value
-    return value
+    if value == "" or value[0] not in FORMULA_PREFIXES:
+        return value
+    if SCOPED_NPM_NAME.fullmatch(value):
+        return value
+    return "'" + value
 
 
-def write_json(
-    dependencies: Iterable[Dependency],
-    path: StrPath,
-    root: StrPath,
-    repositories: Iterable[RepositoryInfo] = (),
-) -> None:
+def write_json(dependencies: list, path: str, root: str, repositories: list) -> None:
     """Write the dependencies and repository summaries to a JSON file.
 
     Parameters
     ----------
-    dependencies : iterable of dict
+    dependencies : list of dict
         The dependency records, written with the same fields as the
         CSV.
-    path : str or os.PathLike
+    path : str
         File to write. An existing file is overwritten.
-    root : str or os.PathLike
+    root : str
         The scanned directory, recorded in the document.
-    repositories : iterable of RepositoryInfo, optional
-        Summaries of the scanned repositories.
+    repositories : list of dict
+        One summary per scanned repository, see `_scan_repos`.
 
     Raises
     ------
@@ -380,15 +355,21 @@ def write_json(
     The document also records when it was generated, in UTC, and the
     name of the tool.
     """
+    rows = []
+    for dep in dependencies:
+        row = {}
+        for column in COLUMNS:
+            row[column] = dep.get(column, "")
+        rows.append(row)
+
     document = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tool": "sbom.py",
         "root": os.path.abspath(root),
-        "repositories": list(repositories),
-        "dependencies": [{col: dep.get(col, "") for col in COLUMNS} for dep in dependencies],
+        "repositories": repositories,
+        "dependencies": rows,
     }
-    # backslashreplace writes file names that aren't valid UTF-8 as
-    # escapes such as \udcff instead of failing.
+    # See write_csv for why backslashreplace is used.
     with open(path, "w", encoding="utf-8", errors="backslashreplace") as f:
         json.dump(document, f, indent=2, ensure_ascii=False)
         f.write("\n")
@@ -399,7 +380,9 @@ def write_json(
 
 def _plural(count: int, singular: str, plural: str) -> str:
     """Return e.g. '1 repository' or '3 repositories'."""
-    return f"{count} {singular if count == 1 else plural}"
+    if count == 1:
+        return f"{count} {singular}"
+    return f"{count} {plural}"
 
 
 def _error(message: str) -> None:
@@ -412,30 +395,73 @@ def _warning(message: str) -> None:
     print(f"Warning: {message}", file=sys.stderr)
 
 
-class _Exit(Exception):
-    """Raised to stop the tool with an exit code and a message.
+def _scan_repos(repos: list) -> tuple:
+    """Scan every repository, reporting broken ones instead of stopping.
+
+    A repository without dependency files is skipped with a warning.
+    A repository with a broken dependency file is skipped with an
+    error.
+
+    Returns
+    -------
+    dependencies : list of dict
+        The dependencies of all repositories that could be read.
+    repositories : list of dict
+        One summary per repository that was read, with its name,
+        path, commit, files and dependency_count.
+    failed : bool
+        True if any repository couldn't be read.
+    """
+    dependencies = []
+    repositories = []
+    failed = False
+    for repo in repos:
+        try:
+            files = find_dependency_files(repo)
+            if len(files) == 0:
+                _warning(
+                    f"no {REQUIREMENTS_FILE} or {PACKAGE_JSON_FILE} in '{repo}', skipping"
+                )
+                continue
+            commit = git_commit(repo)
+            repo_dependencies = read_repo(repo)
+        except (OSError, DependencyFileError) as e:
+            _error(f"skipping '{os.path.basename(repo)}': {e}")
+            failed = True
+            continue
+
+        for dep in repo_dependencies:
+            dep["commit"] = commit
+            dependencies.append(dep)
+        repositories.append(
+            {
+                "name": os.path.basename(repo),
+                "path": repo,
+                "commit": commit,
+                "files": files,
+                "dependency_count": len(repo_dependencies),
+            }
+        )
+    return dependencies, repositories, failed
+
+
+def run(argv: list) -> int:
+    """Run the command line tool and return its exit code.
+
+    Results are printed to stdout, warnings and errors to stderr.
 
     Parameters
     ----------
-    code : int
-        Exit code for `run` to return.
-    message : str, optional
-        Error message to print, if any.
-    """
+    argv : list of str
+        Command line arguments without the program name, as in
+        ``sys.argv[1:]``.
 
-    def __init__(self, code: int, message: str = "") -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
-
-def _parse_args(argv: Sequence[str]) -> str:
-    """Return the absolute path of the directory argument.
-
-    Raises
-    ------
-    _Exit
-        After argparse has printed the help text or a usage error.
+    Returns
+    -------
+    int
+        `EXIT_OK` (0) if the SBOM was saved or the help was shown,
+        `EXIT_ERROR` (1) if something failed, even if the SBOM was
+        saved, or `EXIT_USAGE` (2) for invalid arguments.
     """
     parser = argparse.ArgumentParser(
         prog="sbom.py",
@@ -450,119 +476,35 @@ def _parse_args(argv: Sequence[str]) -> str:
         args = parser.parse_args(argv)
     except SystemExit as e:
         # argparse has already printed the help text or the usage error.
-        raise _Exit(EXIT_OK if e.code == 0 else EXIT_USAGE) from None
-    directory: str = args.directory
-    return os.path.abspath(directory)
+        if e.code == 0:
+            return EXIT_OK
+        return EXIT_USAGE
+    root = os.path.abspath(args.directory)
 
-
-def _find_repos_in(root: str) -> list[str]:
-    """Return the repositories in root, like `find_repos`.
-
-    Raises
-    ------
-    _Exit
-        With a helpful message if `root` doesn't exist, isn't a
-        directory, can't be read or contains no repositories.
-    """
     if not os.path.exists(root):
-        raise _Exit(EXIT_ERROR, f"'{root}' does not exist")
+        _error(f"'{root}' does not exist")
+        return EXIT_ERROR
     if not os.path.isdir(root):
-        raise _Exit(EXIT_ERROR, f"'{root}' is not a directory")
+        _error(f"'{root}' is not a directory")
+        return EXIT_ERROR
     try:
         repos = find_repos(root)
     except OSError as e:
-        raise _Exit(EXIT_ERROR, f"could not read '{root}': {e.strerror}") from e
-    if not repos:
-        raise _Exit(EXIT_ERROR, _no_repos_message(root))
-    return repos
+        _error(f"could not read '{root}': {e.strerror}")
+        return EXIT_ERROR
+    if len(repos) == 0:
+        message = f"no git repositories found in '{root}'"
+        if os.path.exists(os.path.join(root, ".git")):
+            message += (
+                f"\n'{root}' is itself a git repository. Pass the directory "
+                "that contains your repositories instead."
+            )
+        _error(message)
+        return EXIT_ERROR
 
+    print(f"Found {_plural(len(repos), 'repository', 'repositories')} in '{root}'")
+    dependencies, repositories, failed = _scan_repos(repos)
 
-def _no_repos_message(root: str) -> str:
-    """Return the error message for a directory without repositories.
-
-    If `root` is itself a repository, a hint says what to pass instead.
-    """
-    message = f"no git repositories found in '{root}'"
-    if os.path.exists(os.path.join(root, ".git")):
-        message += (
-            f"\n'{root}' is itself a git repository. Pass the directory that "
-            "contains your repositories instead."
-        )
-    return message
-
-
-def _read_repo_info(repo: str) -> tuple[list[Dependency], RepositoryInfo] | None:
-    """Return a repository's dependencies and summary.
-
-    Returns
-    -------
-    tuple of (list of dict, RepositoryInfo) or None
-        None, after a warning, if the repository has no dependency
-        files.
-
-    Raises
-    ------
-    OSError
-        If the repository can't be read.
-    DependencyFileError
-        If a dependency file can't be read or parsed.
-    """
-    files = find_dependency_files(repo)
-    if not files:
-        _warning(f"no {REQUIREMENTS_FILE} or {PACKAGE_JSON_FILE} in '{repo}', skipping")
-        return None
-    commit = git_commit(repo)
-    dependencies = _scan_repo(repo, commit)
-    info: RepositoryInfo = {
-        "name": os.path.basename(repo),
-        "path": repo,
-        "commit": commit,
-        "files": files,
-        "dependency_count": len(dependencies),
-    }
-    return dependencies, info
-
-
-def _scan_repos(
-    repos: Iterable[str],
-) -> tuple[list[Dependency], list[RepositoryInfo], bool]:
-    """Scan every repository, reporting broken ones instead of stopping.
-
-    Returns
-    -------
-    dependencies : list of dict
-        The dependencies of all repositories that could be read.
-    repositories : list of RepositoryInfo
-        Summaries of those repositories.
-    failed : bool
-        True if any repository couldn't be read.
-    """
-    dependencies: list[Dependency] = []
-    repositories: list[RepositoryInfo] = []
-    failed = False
-    for repo in repos:
-        try:
-            result = _read_repo_info(repo)
-        except (OSError, DependencyFileError) as e:
-            _error(f"skipping '{os.path.basename(repo)}': {e}")
-            failed = True
-            continue
-        if result is not None:
-            dependencies.extend(result[0])
-            repositories.append(result[1])
-    return dependencies, repositories, failed
-
-
-def _save(
-    root: str, dependencies: list[Dependency], repositories: list[RepositoryInfo]
-) -> None:
-    """Write sbom.csv and sbom.json into root and print their paths.
-
-    Raises
-    ------
-    _Exit
-        If either file can't be written.
-    """
     csv_path = os.path.join(root, CSV_FILE)
     json_path = os.path.join(root, JSON_FILE)
     try:
@@ -571,38 +513,12 @@ def _save(
         write_json(dependencies, json_path, root, repositories)
         print(f"Saved SBOM in JSON format to '{json_path}'")
     except OSError as e:
-        raise _Exit(EXIT_ERROR, f"could not write SBOM: {e}") from e
+        _error(f"could not write SBOM: {e}")
+        return EXIT_ERROR
 
-
-def run(argv: Sequence[str]) -> int:
-    """Run the command line tool and return its exit code.
-
-    Results are printed to stdout, warnings and errors to stderr.
-
-    Parameters
-    ----------
-    argv : sequence of str
-        Command line arguments without the program name, as in
-        ``sys.argv[1:]``.
-
-    Returns
-    -------
-    int
-        `EXIT_OK` (0) if the SBOM was saved or the help was shown,
-        `EXIT_ERROR` (1) if something failed, even if the SBOM was
-        saved, or `EXIT_USAGE` (2) for invalid arguments.
-    """
-    try:
-        root = _parse_args(argv)
-        repos = _find_repos_in(root)
-        print(f"Found {_plural(len(repos), 'repository', 'repositories')} in '{root}'")
-        dependencies, repositories, failed = _scan_repos(repos)
-        _save(root, dependencies, repositories)
-    except _Exit as e:
-        if e.message:
-            _error(e.message)
-        return e.code
-    return EXIT_ERROR if failed else EXIT_OK
+    if failed:
+        return EXIT_ERROR
+    return EXIT_OK
 
 
 if __name__ == "__main__":
